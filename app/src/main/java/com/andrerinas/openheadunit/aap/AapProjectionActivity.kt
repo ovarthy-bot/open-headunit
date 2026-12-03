@@ -114,7 +114,7 @@ import java.io.File
 
 class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, VideoDimensionsListener {
 
-    private enum class OverlayState { STARTING, RECONNECTING, HIDDEN }
+    private enum class OverlayState { STARTING, RECONNECTING, USB_IDLE, HIDDEN }
 
     private lateinit var projectionView: IProjectionView
     private val videoDecoder: VideoDecoder by lazy { App.provide(this).videoDecoder }
@@ -290,20 +290,24 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
             val gap = SystemClock.elapsedRealtime() - lastFrame
             val linkQuiet = linkQuietMs()
             val pictureStopped = gap > ProjectionWatchdogPolicy.FRAME_GAP_MS
-            if (overlayState == OverlayState.HIDDEN &&
-                ProjectionWatchdogPolicy.shouldShowReconnecting(gap, linkQuiet)
-            ) {
+            val quiet = ProjectionWatchdogPolicy.shouldShowReconnecting(gap, linkQuiet)
+            val usb = commManager.isUsbSession
+            val watchingIdle = overlayState == OverlayState.HIDDEN || overlayState == OverlayState.USB_IDLE
+            val showLost = watchingIdle && quiet && (!usb || commManager.usbIdleProbeTimedOut())
+            if (overlayState == OverlayState.HIDDEN && showLost) {
                 AppLog.w(
                     "AapProjectionActivity: picture idle for ${gap}ms and the link has been silent " +
                         "for ${describeQuiet(linkQuiet)} - treating this as a lost connection"
                 )
-                showReconnectingOverlay()
+                showReconnectingOverlay(if (usb) OverlayState.USB_IDLE else OverlayState.RECONNECTING)
+            } else if (overlayState == OverlayState.USB_IDLE && !showLost) {
+                hideReconnectingOverlay("USB idle check cleared")
             } else if (overlayState == OverlayState.RECONNECTING && gap < 2000) {
                 hideReconnectingOverlay("frames resumed")
             } else {
                 if (!pictureStopped) {
                     lastIdleReportMs = 0L
-                } else if (overlayState == OverlayState.HIDDEN) {
+                } else if (overlayState == OverlayState.HIDDEN && !quiet) {
                     reportIdlePicture(gap, linkQuiet)
                 }
                 // Decoder producing but display possibly frozen (issue #650).
@@ -1436,6 +1440,7 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         watchdogHandler.removeCallbacks(exitRunnable)
         watchdogHandler.removeCallbacks(fytCallScreenRunnable)
         FytCallScreen.restore(this)
+        TsMainUiAudioChannel.cancel()
         if (isOrientationReceiverRegistered) {
             unregisterReceiver(orientationReceiver)
             isOrientationReceiverRegistered = false
@@ -1497,7 +1502,9 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         closeCallRaiseEpisode("the projection is back in front")
         AppLog.i("AapProjectionActivity: onResume")
         // Coming back from the stock car screen on a Topway unit leaves the speakers on the car.
-        TsMainUiAudioChannel.restore(this, "projection resumed")
+        // Only ask MainUI for Android audio when Audio Sink is enabled; when audio stays on OEM
+        // car Bluetooth, sending CLOSEMEDIA forces iDrive/NTG5.2 to switch away to AUX/radio.
+        TsMainUiAudioChannel.restore(this, "projection resumed", settings.enableAudioSink)
         showAuxDisplay()
         // Show the one-time rename notice even here, on top of an active projection.
         RenameNotice.maybeShow(this, App.provide(this).settings)
@@ -1735,9 +1742,9 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         ToastUtils.showToast(this, getString(text), Toast.LENGTH_LONG)
     }
 
-    private fun showReconnectingOverlay() {
+    private fun showReconnectingOverlay(state: OverlayState = OverlayState.RECONNECTING) {
         AppLog.i("Showing reconnecting overlay")
-        overlayState = OverlayState.RECONNECTING
+        overlayState = state
         val overlay = findViewById<View>(R.id.loading_overlay) ?: return
         if (settings.hudMirroring) {
             overlay.scaleX = -1.0f
@@ -3071,9 +3078,19 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         }
 
         // A bound volume key goes on to CommManager like any other key.
+        // Unbound media keys that MediaKeyRoutingPolicy leaves to OEM Bluetooth/firmware must also
+        // pass through via super.dispatchKeyEvent instead of being swallowed here.
+        val btLinkForMedia = if (ProjectionKeyPolicy.isMediaKey(event.keyCode)) {
+            commManager.btMediaLinkForKeys()
+        } else {
+            null
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK ||
             ProjectionKeyPolicy.isLocalKey(event.keyCode, cachedKeyBindings, volumeToPhone, "projection") ||
-            (ProjectionKeyPolicy.isVolumeKey(event.keyCode) && !transportStarted)) {
+            (ProjectionKeyPolicy.isVolumeKey(event.keyCode) && !transportStarted) ||
+            ProjectionKeyPolicy.mediaKeyLeftToFirmware(
+                event.keyCode, cachedKeyBindings, settings.mediaKeyRouting, btLinkForMedia
+            )) {
             return super.dispatchKeyEvent(event)
         }
 

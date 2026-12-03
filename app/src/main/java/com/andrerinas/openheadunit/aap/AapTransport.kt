@@ -56,10 +56,11 @@ import com.andrerinas.openheadunit.utils.Utils
  * Core AAP message pump.
  *
  * Owns three [HandlerThread]s:
- * - **Send** (`AapTransport:Handler::Send`) — encrypts and delivers outbound messages.
- * - **Poll** (`AapTransport:Handler::Poll`) — reads, decrypts, and dispatches inbound messages.
- * - **Video** (`AapTransport:Handler::Video`) — assembles and decodes the picture, so the
+ * - **Send** (`Aap::Send`) — encrypts and delivers outbound messages.
+ * - **Poll** (`Aap::Poll`) — reads, decrypts, and dispatches inbound messages.
+ * - **Video** (`Aap::Video`) — assembles and decodes the picture, so the
  *   decoder's own backpressure park cannot hold the socket shut on every other channel.
+ * A second-screen session adds a fourth, **Video aux** (`Aap::VideoAux`), for its stream.
  *
  * Lifecycle: [startHandshake] → [startReading] → message loop → [stop]/[quit].
  *
@@ -140,7 +141,9 @@ class AapTransport(
     private var retiringWorkers: List<Thread> = emptyList()
 
     private val micRecorder: MicRecorder = MicRecorder(context)
-    internal val bluetoothControl = AapControlBluetooth(context, send = ::sendIfCurrent)
+    internal val bluetoothControl = AapControlBluetooth(context, send = { reply, current ->
+        sendIfCurrent({ if (current()) reply else null })
+    })
     internal val sensorSubscriptions = GalSensorSubscriptions<SensorEvent>()
     private val droppedSensorEvents = HashMap<Int, Int>(4)
     private var lastSensorDropLogMs = 0L
@@ -219,7 +222,7 @@ class AapTransport(
                 // must invalidate its snapshot before a prepared report starts its write.
                 if (closing || mediaSessions.current(channel) !== session) continue
                 val message = AapMessage(channel, Media.MsgType.MEDIA_MESSAGE_STATS_VALUE, report)
-                if (sendEncryptedMessage(message.data, message.size) < 0) return
+                if (sendEncryptedMessage(message.data, message.size) == AapTlsWriter.Result.FAILED) return
             }
             if (!closing && active.isNotEmpty()) sendHandler?.postDelayed(this, GalRuntimeOptions.MIN_REPORT_MS)
         }
@@ -292,7 +295,7 @@ class AapTransport(
             data = it.obj as ByteArray,
             length = it.arg2
         )
-        if (result < 0) return@Callback true
+        if (result == AapTlsWriter.Result.FAILED) return@Callback true
         val finishedMs = SystemClock.elapsedRealtime()
         val channel = (it.obj as ByteArray)[0].toInt() and 0xff
         if (audioTimingActive && Channel.isAudio(channel) && finishedMs >= nextSendTimingMs &&
@@ -317,15 +320,44 @@ class AapTransport(
         // The developer head-unit server answers pings but need not initiate them. Native
         // wireless peers also track HU pings independently of media, so keep the cadence
         // even while video/audio flows. Sending never refreshes actual inbound link health.
+        enqueueMessage(controlPing())
+        // Queue publication and retirement share the lock. TLS I/O stays on the normal
+        // send callback outside this lock, and quit retains the existing read/write deadlines.
+        handler.postDelayed(keepaliveRunnable, KEEPALIVE_INTERVAL_MS)
+    }
+
+    private fun controlPing(): AapMessage {
         val request = Control.PingRequest.newBuilder()
             // GAL uses nanoseconds; elapsedRealtime also works on API 16.
             .setTimestamp(SystemClock.elapsedRealtime() * 1_000_000L)
             .build()
-        enqueueMessage(AapMessage(Channel.ID_CTR,
-            Control.ControlMsgType.MESSAGE_PING_REQUEST_VALUE, request))
-        // Queue publication and retirement share the lock. TLS I/O stays on the normal
-        // send callback outside this lock, and quit retains the existing read/write deadlines.
-        handler.postDelayed(keepaliveRunnable, KEEPALIVE_INTERVAL_MS)
+        return AapMessage(Channel.ID_CTR, Control.ControlMsgType.MESSAGE_PING_REQUEST_VALUE, request)
+    }
+
+    // A probe belongs to this transport and to one uninterrupted stretch of inbound silence.
+    private var usbProbeInboundMs = 0L
+    @Volatile private var usbProbeFinishedMs = 0L
+
+    internal fun usbIdleProbeTimedOut(): Boolean = synchronized(lifecycleLock) {
+        if (closing || !presentationSession.isActive || aapRead == null ||
+            !tlsWriter.isReady || connection?.type != ProjectionConnection.Type.USB) return false
+
+        val now = SystemClock.elapsedRealtime()
+        val inbound = lastMessageReceivedMs
+        if (inbound == 0L || now - inbound <= ProjectionWatchdogPolicy.LINK_QUIET_MS) return false
+        val finished = usbProbeFinishedMs
+        if (usbProbeInboundMs == inbound) return finished != 0L && now - finished >= USB_PROBE_REPLY_MS
+        if (usbProbeInboundMs != 0L && finished == 0L) return false // A write is still pending.
+
+        usbProbeFinishedMs = 0L
+        usbProbeInboundMs = inbound
+        val queued = sendIfCurrent({ if (lastMessageReceivedMs == inbound) controlPing() else null }) { sent ->
+            // If skipped, this inbound timestamp is obsolete. If sent, the reply window starts now.
+            usbProbeFinishedMs = SystemClock.elapsedRealtime()
+            if (sent) AppLog.d("AapTransport: sent idle USB link probe")
+        }
+        if (!queued) usbProbeInboundMs = 0L
+        false
     }
 
     val isAlive: Boolean
@@ -833,7 +865,7 @@ class AapTransport(
             )
         }
         aapAudio.bindPresentationController(presentationController)
-        videoLane = VideoLane(Channel.ID_VID, aapVideo, "AapTransport:Handler::Video", ::currentMediaSession, ::sendMediaAck)
+        videoLane = VideoLane(Channel.ID_VID, aapVideo, AapThreadNames.VIDEO, ::currentMediaSession, ::sendMediaAck)
 
         // A rebuilt codec resumes on a P-frame and can render nothing until an IDR arrives, which
         // the phone sends on its own ~69s cadence and which nothing in AAP can request. So this is
@@ -855,13 +887,14 @@ class AapTransport(
      * the wire length; rewrite it with TLS output bytes, excluding the envelope. This routine
      * does not split messages or add FIRST's optional total-length field.
      */
-    private fun sendEncryptedMessage(data: ByteArray, length: Int): Int {
-        if (tlsWriter.send(data, length) != AapTlsWriter.Result.FAILED) return 0
-        AppLog.w("AapTransport: encrypted write failed or incomplete")
-        // Microphone DATA and queued control messages share this writer. Once a TLS record is
-        // incomplete, neither path can continue the byte stream; retire the whole transport.
-        quit()
-        return -1
+    private fun sendEncryptedMessage(data: ByteArray, length: Int): AapTlsWriter.Result {
+        val result = tlsWriter.send(data, length)
+        if (result == AapTlsWriter.Result.FAILED) {
+            AppLog.w("AapTransport: encrypted write failed or incomplete")
+            // An incomplete TLS record retires the whole byte stream, regardless of channel.
+            quit()
+        }
+        return result
     }
 
     internal fun pauseForSleep() {
@@ -886,7 +919,7 @@ class AapTransport(
             val delivery = FinalMessageDelivery.send(
                 onWriterThread = Thread.currentThread() === sendThread,
                 enqueueFirst = { handler?.postAtFrontOfQueue(it) == true },
-                write = { sendEncryptedMessage(msg.data, msg.size) == 0 },
+                write = { sendEncryptedMessage(msg.data, msg.size) != AapTlsWriter.Result.FAILED },
             )
             AppLog.i("AapTransport: ByeBye write $delivery")
         } finally {
@@ -1155,7 +1188,7 @@ class AapTransport(
         // The aux sink is announced as H.264 only, so the main picture's codec does not apply.
         auxAnnouncedCodec?.let(video::recordAnnouncedCodec)
         val lane = VideoLane(
-            Channel.ID_VID2, video, "AapTransport:Handler::VideoAux", ::currentMediaSession, ::sendMediaAck,
+            Channel.ID_VID2, video, AapThreadNames.VIDEO_AUX, ::currentMediaSession, ::sendMediaAck,
         )
         val opened = synchronized(lifecycleLock) {
             // quit snapshots the workers under this lock, so a lane started here is always joined.
@@ -1212,12 +1245,12 @@ class AapTransport(
 
                 videoLane.start()
 
-                sendThread = HandlerThread("AapTransport:Handler::Send", Process.THREAD_PRIORITY_AUDIO)
+                sendThread = HandlerThread(AapThreadNames.SEND, Process.THREAD_PRIORITY_AUDIO)
                 sendThread!!.start()
                 sendHandler = Handler(sendThread!!.looper, sendHandlerCallback)
                 sendHandler?.post { LegacyOptimizer.setHighPriority() }
 
-                pollThread = HandlerThread("AapTransport:Handler::Poll", Process.THREAD_PRIORITY_AUDIO)
+                pollThread = HandlerThread(AapThreadNames.POLL, Process.THREAD_PRIORITY_AUDIO)
                 pollThread!!.start()
                 pollHandler = Handler(pollThread!!.looper, pollHandlerCallback)
                 pollHandler?.post { LegacyOptimizer.setHighPriority() }
@@ -1622,13 +1655,17 @@ class AapTransport(
     internal fun sendSensorResponse(message: AapMessage): Boolean =
         !closing && tlsWriter.isReady && aapRead != null && enqueueMessage(message)
 
-    /** Worker-produced replies must still belong to an open channel at the actual write. */
-    internal fun sendIfCurrent(message: AapMessage, current: () -> Boolean): Boolean {
+    /** True means queued. On the writer, null skips a stale message; only a completed TLS write is sent. */
+    private inline fun sendIfCurrent(
+        crossinline messageIfCurrent: () -> AapMessage?,
+        crossinline onComplete: (sent: Boolean) -> Unit = {},
+    ): Boolean {
         if (!tlsWriter.isReady) return false
         return sendHandler?.post {
-            if (!closing && presentationSession.isActive && current()) {
-                sendEncryptedMessage(message.data, message.size)
-            }
+            if (closing || !presentationSession.isActive || !tlsWriter.isReady) return@post
+            val message = messageIfCurrent()
+            if (message == null) onComplete(false)
+            else if (sendEncryptedMessage(message.data, message.size) == AapTlsWriter.Result.SENT) onComplete(true)
         } == true
     }
 
@@ -1735,6 +1772,7 @@ class AapTransport(
         private const val MSG_POLL = 1
         private const val MSG_SEND = 2
         private const val KEEPALIVE_INTERVAL_MS = 1_000L
+        private const val USB_PROBE_REPLY_MS = 4_000L
 
         private val galVersionPolicy = GalVersionPolicy()
         // Each version exchange has its own wall-clock budget; retries do not extend it.

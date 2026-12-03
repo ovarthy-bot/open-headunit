@@ -907,6 +907,16 @@ class Settings(private val context: Context) {
         get() = prefs.getBoolean("keep-dummy-vpn-during-session", false)
         set(value) { prefs.edit().putBoolean("keep-dummy-vpn-during-session", value).apply() }
 
+    /** Opens a plugged-in CarPlay box instead of ignoring it. Off until a real box and iPhone pass. */
+    var carPlayBoxEnabled: Boolean
+        get() = prefs.getBoolean("carplay-box-enabled", false)
+        set(value) { prefs.edit().putBoolean("carplay-box-enabled", value).apply() }
+
+    /** Opens an iPhone itself, with no box. Off until an iPhone round passes. */
+    var carPlayNativeEnabled: Boolean
+        get() = prefs.getBoolean("carplay-native-enabled", false)
+        set(value) { prefs.edit().putBoolean("carplay-native-enabled", value).apply() }
+
     /**
      * Whether this unit leaves its own WiFi network for the WiFi Direct bring-up, as a
      * [com.andrerinas.openheadunit.connection.wifi.direct.StationStandDownMode] value. A user who
@@ -1182,17 +1192,23 @@ class Settings(private val context: Context) {
         set(value) { prefs.edit().putInt("wifi-direct-group-name-changes", value).apply() }
 
     /**
-     * Set once three wireless sessions in a row set up every channel and rendered nothing.
+     * Set once three wireless sessions in a row on one link set up every channel and rendered nothing.
      *
      * The conclusion rather than the counter, the way `playback-focus-self-defeating` is: the
      * streak itself is [com.andrerinas.openheadunit.connection.VideoStarvationPolicy]'s and lives
      * in memory. Cleared only by the user changing the resolution or the frame rate, because the
      * cap is what makes the session render and clearing it on a rendering session would earn it
-     * again every time.
+     * again every time. Read it through CommManager.linkProvedTooSlow, which applies it to the
+     * session's link.
      */
-    var videoProfileStarvationCap: Boolean
+    var videoProfileStarvationCapStored: Boolean
         get() = prefs.getBoolean("video-profile-starvation-cap", false)
         set(value) { prefs.edit().putBoolean("video-profile-starvation-cap", value).apply() }
+
+    /** The links [videoProfileStarvationCapStored] covers, encoded by VideoStarvationPolicy. Empty means every link, which is how a cap stored before links were kept reads. */
+    var videoProfileStarvationCapLinks: Set<String>
+        get() = prefs.getStringSet("video-profile-starvation-cap-links", null)?.toSet() ?: emptySet()
+        set(value) { prefs.edit().putStringSet("video-profile-starvation-cap-links", HashSet(value)).apply() }
 
     /**
      * Asks the decoder for low-latency mode, through whichever key its vendor understands.
@@ -1510,10 +1526,47 @@ class Settings(private val context: Context) {
     /** Whether WiFi/wireless settings should be shown (empty selection shows everything). */
     fun showsWifi(): Boolean = connectionModes.isEmpty() || ConnectionMode.WIFI in connectionModes
     /** The external-GPS choice only applies when a phone is connected; false only for Self-only. */
-    fun showsExternalGps(): Boolean = showsUsb() || showsWifi()
+    fun showsExternalGps(): Boolean = showsAndroidAuto() && (showsUsb() || showsWifi())
 
-    /** Whether Self Mode settings should be shown (empty selection shows everything). */
-    fun showsSelf(): Boolean = connectionModes.isEmpty() || ConnectionMode.SELF in connectionModes
+    /** Whether Self Mode settings should be shown (Android Auto only). */
+    fun showsSelf(): Boolean = showsAndroidAuto() && (connectionModes.isEmpty() || ConnectionMode.SELF in connectionModes)
+
+    /**
+     * Which projection platform(s) the user uses. Drives which settings, wizard steps, and
+     * background listeners are active. Migrated once: existing users with CarPlay already enabled
+     * default to [ProjectionPlatform.BOTH], everyone else to [ProjectionPlatform.ANDROID_AUTO].
+     */
+    enum class ProjectionPlatform(val key: String) {
+        ANDROID_AUTO("android_auto"),
+        CARPLAY("carplay"),
+        BOTH("both");
+
+        val includesAndroidAuto: Boolean get() = this != CARPLAY
+        val includesCarPlay: Boolean get() = this != ANDROID_AUTO
+
+        companion object {
+            fun fromKey(key: String?): ProjectionPlatform? = values().firstOrNull { it.key == key }
+        }
+    }
+
+    var projectionPlatform: ProjectionPlatform
+        get() {
+            val stored = ProjectionPlatform.fromKey(prefs.getString("projection-platform", null))
+            if (stored != null) return stored
+            val migrated = if (carPlayNativeEnabled || carPlayBoxEnabled) {
+                ProjectionPlatform.BOTH
+            } else {
+                ProjectionPlatform.ANDROID_AUTO
+            }
+            projectionPlatform = migrated
+            return migrated
+        }
+        set(value) {
+            prefs.edit().putString("projection-platform", value.key).apply()
+        }
+
+    fun showsAndroidAuto(): Boolean = projectionPlatform.includesAndroidAuto
+    fun showsCarPlay(): Boolean = projectionPlatform.includesCarPlay
 
     var autoConnectLastSession: Boolean
         get() = prefs.getBoolean("auto-connect-last-session", false)
